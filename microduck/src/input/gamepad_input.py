@@ -8,7 +8,7 @@ import select
 import threading
 from pathlib import Path
 
-from input.input_source import InputSource, UserInput
+from input.input_source import InputSource, UserInput, copy_user_input, request_gesture
 
 # Stick fraction below which the axis is treated as centered (drift rejection).
 DEADZONE = 0.12
@@ -67,6 +67,21 @@ class GamepadInputSource(InputSource):
         imu_button: button name that toggles the IMU display, or None to disable.
         device_path: explicit /dev/input/jsX path, or None to auto-detect.
         stop_flag_path: path to the stop flag file polled by the scheduler.
+        button_emotions: mapping from button name to head emotion name, e.g. {"X": "yes"}.
+        posture_button: button name that toggles the sitstand posture (sit /
+            stand), or None to disable.
+        gesture_buttons: mapping from button name to policy slot name, e.g.
+            {"R3": "groundpick"}. Each press asks the router for one episode.
+            Trigger names (``"RT"`` / ``"LT"``, see ``TRIGGER_AXES``) are accepted
+            too: every face / shoulder / meta button of XBOX_BUTTONS is already
+            claimed by a move, an emotion, the posture, the idle toggle, the IMU
+            display or the stop flag, and a trigger is how the reference runtime
+            asks for a skill as well. A trigger fires on its rising edge only,
+            because the joystick driver repeats the axis value while it is held.
+        idle_button: button name that toggles the head idle look-around, or None to disable.
+        on_emotion: callback invoked with an emotion name on an emotion button press.
+        on_idle_toggle: callback invoked with the new enabled flag; must return the
+            resulting state to be displayed.
     """
 
     def __init__(
@@ -76,15 +91,44 @@ class GamepadInputSource(InputSource):
         imu_button: str | None = "BACK",
         device_path: str | None = None,
         stop_flag_path: str = "/tmp/microduck_scheduler.stop",
+        button_emotions: dict[str, str] | None = None,
+        posture_button: str | None = None,
+        gesture_buttons: dict[str, str] | None = None,
+        idle_button: str | None = None,
+        on_emotion=None,
+        on_idle_toggle=None,
     ) -> None:
         self._button_moves = button_moves if button_moves is not None else {"A": "walk"}
+        self._button_emotions = button_emotions or {}
+        self._gesture_buttons = gesture_buttons or {}
+        self._idle_button = idle_button
+        self._on_emotion = on_emotion
+        self._on_idle_toggle = on_idle_toggle
+        self._idle_enabled = True
         self._stop_flag_path = Path(stop_flag_path)
         self._device_path = device_path
 
         # Resolve button names to joystick button numbers once, up front.
         self._move_numbers = {self._number(name): move for name, move in self._button_moves.items()}
+        self._emotion_numbers = {
+            self._number(name): emotion for name, emotion in self._button_emotions.items()
+        }
         self._stop_number = self._number(stop_button)
         self._imu_number = self._number(imu_button) if imu_button else None
+        self._posture_number = self._number(posture_button) if posture_button else None
+        # Gesture names may be buttons or trigger axes; the two arrive through
+        # different event types, so they are resolved into separate tables.
+        self._gesture_numbers = {}
+        self._gesture_axes = {}
+        for name, slot in self._gesture_buttons.items():
+            axis = TRIGGER_AXES.get(name.upper())
+            if axis is None:
+                self._gesture_numbers[self._number(name)] = slot
+            else:
+                self._gesture_axes[axis] = slot
+        # Last known pressed state of a bound trigger, for the rising edge.
+        self._trigger_pressed: dict[int, bool] = {}
+        self._idle_number = self._number(idle_button) if idle_button else None
         self._name_by_number = {v: k for k, v in XBOX_BUTTONS.items()}
 
         self._state = UserInput()
@@ -126,11 +170,7 @@ class GamepadInputSource(InputSource):
 
     def read(self) -> UserInput:
         with self._lock:
-            return UserInput(
-                active_moves=set(self._state.active_moves),
-                velocity=dict(self._state.velocity),
-                show_imu=self._state.show_imu,
-            )
+            return copy_user_input(self._state)
 
     # ------------------------------------------------------------------
     # Internal
@@ -179,6 +219,19 @@ class GamepadInputSource(InputSource):
             self._set_velocity("vy", VY_SIGN * self._normalize(value))
         elif number == _AXIS_RX:
             self._set_velocity("vtheta", VTHETA_SIGN * self._normalize(value))
+        elif number in self._gesture_axes:
+            # Triggers are axes, and js re-emits the current value on every change
+            # of the OTHER axes, so a gesture may only fire on the transition.
+            pressed = value > TRIGGER_PRESS_THRESHOLD
+            was_pressed = self._trigger_pressed.get(number, False)
+            self._trigger_pressed[number] = pressed
+            if pressed and not was_pressed:
+                self._request_gesture(self._gesture_axes[number])
+
+    def _request_gesture(self, slot: str) -> None:
+        with self._lock:
+            request_gesture(self._state, slot)
+        print(f"Gesture '{slot}' requested", end="\r\n", flush=True)
 
     def _set_velocity(self, axis: str, norm: float) -> None:
         # Emit a normalized command in [-1, 1]; scale_velocity() applies the physical limits.
@@ -203,6 +256,21 @@ class GamepadInputSource(InputSource):
                 self._state.show_imu = not self._state.show_imu
             status = "enabled" if self._state.show_imu else "disabled"
             print(f"IMU display {status}", end="\r\n", flush=True)
+        elif number in self._emotion_numbers and self._on_emotion is not None:
+            self._on_emotion(self._emotion_numbers[number])
+        elif self._posture_number is not None and number == self._posture_number:
+            with self._lock:
+                self._state.posture_sit = not self._state.posture_sit
+                sit = self._state.posture_sit
+            print(f"Posture: {'sit' if sit else 'stand'}", end="\r\n", flush=True)
+        elif number in self._gesture_numbers:
+            self._request_gesture(self._gesture_numbers[number])
+        elif self._idle_number is not None and number == self._idle_number:
+            self._idle_enabled = not self._idle_enabled
+            if self._on_idle_toggle is not None:
+                self._idle_enabled = bool(self._on_idle_toggle(self._idle_enabled))
+            status = "enabled" if self._idle_enabled else "disabled"
+            print(f"Head idle look-around {status}", end="\r\n", flush=True)
 
     def _print_help(self) -> None:
         def btn(number: int) -> str:
@@ -213,7 +281,22 @@ class GamepadInputSource(InputSource):
             "  left stick   vx (up/down), vy (left/right)",
             "  right stick  vtheta",
             *(f"  [{btn(number)}]  toggle move '{move}'" for number, move in self._move_numbers.items()),
+            *(
+                f"  [{btn(number)}]  play head emotion '{emotion}'"
+                for number, emotion in self._emotion_numbers.items()
+            ),
         ]
+        if self._posture_number is not None:
+            lines.append(f"  [{btn(self._posture_number)}]  toggle posture sit / stand")
+        lines += [
+            *(f"  [{btn(number)}]  request policy gesture '{slot}'"
+              for number, slot in self._gesture_numbers.items()),
+            *(f"  [{name}]  request policy gesture '{slot}' (on press)"
+              for name, slot in self._gesture_buttons.items()
+              if TRIGGER_AXES.get(name.upper()) is not None),
+        ]
+        if self._idle_number is not None:
+            lines.append(f"  [{btn(self._idle_number)}]  toggle head idle look-around")
         if self._imu_number is not None:
             lines.append(f"  [{btn(self._imu_number)}]  toggle IMU/gyro display")
         lines.append(f"  [{btn(self._stop_number)}]  stop scheduler")

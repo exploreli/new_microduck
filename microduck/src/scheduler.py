@@ -5,7 +5,7 @@ import time
 import math
 from collections import deque
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 
 from constants import (
@@ -20,15 +20,331 @@ from constants import (
     PROXY_ERROR_GAIN,
     PROXY_MAX_PWM,
     PROXY_KP,
+    EPISODIC_POLICY_SLOTS,
+    IDLE_POLICY_SLOTS,
+    RECOVERY_FALL_GRAVITY_Z,
+    RECOVERY_POLICY_SLOTS,
+    RECOVERY_RETRY_DELAY_S,
+    SELF_RECOVERING_POLICY_SLOTS,
+    STANDING_SWITCH_DWELL_TICKS,
+    STANDING_SWITCH_THRESHOLD,
+    POLICY_SLOTS,
 )
 from controller import ControllerProtocol
 from imu_reader import imu_quat_to_body
 from observer import Observer, Observation
 from input.input_source import InputSource, UserInput, scale_velocity
+from moves.head_behavior import get_sequencer
 from moves.move import MotorCommand, Move, MoveState
+from moves.policy_move import PolicyMove, build_policy_moves, trunk_projected_gravity
 from moves.rotate_head import RotateHeadMove
 from moves.squat import SquatMove
-from moves.walk import WalkMove
+
+if TYPE_CHECKING:
+    from moves.head_behavior import HeadBehaviorSequencer
+
+
+class PolicyRouter:
+    """Pick which RL policy slot owns the command pipeline, one layer at a time.
+
+    Three layers, highest priority first:
+
+    1. *fall recovery* (standup): engages on its own as soon as the trunk passes
+       the fall gate (or on an explicit request) and keeps the pipeline until the
+       duck has been upright for a moment or the attempt times out. A duck that
+       is still down gets another attempt, spaced by RECOVERY_RETRY_DELAY_S.
+       The automatic half of that rule is held off while an episode that is
+       *meant* to invert the duck (a roulade) is running, see
+       ``_episode_allows_inversion``;
+    2. *gestures* (ground pick, roulade, ball kick): one request latches one full
+       episode, so a single press survives the walk/idle switching underneath it;
+    3. *locomotion* (walk versus the idle posture slot): routing on velocity
+       command magnitude, described below.
+
+    A SELF_RECOVERING_POLICY_SLOTS file (velstand) collapses layers 1 and 3 onto
+    itself: that one network was trained to walk AND to get up, so it takes both
+    locomotion branches (there is no idle posture to switch to) and standup stops
+    being routed. Two networks cannot trade a half-finished recovery: the 61D each
+    one feeds on carries its own last_action, and the duck is lying in the middle
+    of the observation the locomotion policy was trained on.
+
+    The locomotion layer mirrors robotd's DEFAULT_STANDING_THRESHOLD behaviour:
+    an idle command keeps the robot standing through the idle slot (sitstand when
+    it is installed, otherwise stand), any command above the threshold hands
+    control back to the walk policy immediately. Switching *into* standing
+    requires the request to persist for `dwell_ticks` (hysteresis against stick
+    drift), while switching back to walking is instantaneous.
+
+    The user's own toggle stays authoritative: the router only runs when the raw
+    input asks for at least one policy slot, and clears every slot otherwise. It
+    only ever edits the policy slots, and never activates two of them at once —
+    the incoming move waits for the outgoing one to finish its STOPPING
+    transition.
+    """
+
+    def __init__(
+        self,
+        moves: dict[str, Move],
+        slots: tuple[str, ...] | None = None,
+        threshold: float = STANDING_SWITCH_THRESHOLD,
+        dwell_ticks: int = STANDING_SWITCH_DWELL_TICKS,
+        idle_slots: tuple[str, ...] = IDLE_POLICY_SLOTS,
+        episodic_slots: tuple[str, ...] = EPISODIC_POLICY_SLOTS,
+        recovery_slots: tuple[str, ...] = RECOVERY_POLICY_SLOTS,
+        self_recovering_slots: tuple[str, ...] = SELF_RECOVERING_POLICY_SLOTS,
+        fall_gravity_z: float = RECOVERY_FALL_GRAVITY_Z,
+    ) -> None:
+        self._moves = moves
+        configured = tuple(slots if slots is not None else POLICY_SLOTS)
+        self._slots = tuple(slot for slot in configured if slot in moves)
+        self._idle_slots = tuple(slot for slot in idle_slots if slot in moves)
+        self._episodic_slots = tuple(slot for slot in episodic_slots if slot in moves)
+        self._recovery_slots = tuple(slot for slot in recovery_slots if slot in moves)
+        # Filled by the install check below, so it has to exist first.
+        self._installed: dict[str, bool] = {}
+        # "RL locomotion on" is the user's walk toggle (main.MOVE_KEYS), and that
+        # key names a slot which may not even be installed: a duck trained with
+        # velstand.onnx only has no walk.onnx to press. The switch is therefore
+        # read off the CONFIGURED pair plus every self-recovering candidate, while
+        # the slots _publish may edit stay the ones that actually exist.
+        self._enable_slots = tuple(dict.fromkeys(
+            configured + tuple(slot for slot in self_recovering_slots if slot in moves)
+        ))
+        self._self_recovering = self._first_installed(
+            tuple(slot for slot in self_recovering_slots if slot in moves)
+        )
+        # One network for every locomotion job: the pair collapses onto it and the
+        # two layers it replaces (idle posture, standup) stop being routed.
+        if self._self_recovering is not None:
+            self._slots = (self._self_recovering,)
+            self._idle_slots = ()
+            self._recovery_slots = ()
+        # Everything the router may name, highest layer last. The configured pair
+        # is included even when a file is missing: pressing 'v' on a duck that has
+        # no walk.onnx must not leave that name in active_moves next to the slot
+        # the router picked instead (velstand). Only registered moves are checked
+        # for the mutual exclusion below.
+        self._all_slots = tuple(dict.fromkeys(
+            self._enable_slots + self._slots
+            + self._idle_slots + self._episodic_slots + self._recovery_slots
+        ))
+        self._threshold = threshold
+        self._dwell_ticks = max(1, dwell_ticks)
+        self._fall_gravity_z = fall_gravity_z
+        self._selected: str | None = None
+        self._candidate: str | None = None
+        self._candidate_ticks = 0
+        # Slot latched by an episode (gesture or recovery), and the request
+        # counters already consumed for each one-shot slot.
+        self._engaged: str | None = None
+        self._seen_requests: dict[str, int] = {}
+        self._retry_after_s = float("-inf")
+
+    @property
+    def selected(self) -> str | None:
+        return self._selected
+
+    @property
+    def engaged(self) -> str | None:
+        """Slot currently running an episode above the locomotion layer."""
+        return self._engaged
+
+    def route(self, obs: Observation) -> None:
+        if not self._all_slots:
+            return
+
+        active = obs.user_input.active_moves
+        if not (active & set(self._enable_slots)):
+            # Policies switched off by the user: nothing automatic, and pending
+            # gesture requests are dropped instead of banked for later.
+            active.difference_update(self._all_slots)
+            self._selected = None
+            self._candidate = None
+            self._candidate_ticks = 0
+            self._engaged = None
+            self._retry_after_s = float("-inf")
+            self._sync_requests(obs)
+            return
+
+        chosen = self._route_recovery(obs)
+        if chosen is None:
+            chosen = self._route_gesture(obs)
+        if chosen is None and self._engaged is None:
+            chosen = self._route_locomotion(obs)
+
+        self._publish(active, chosen)
+
+    # ------------------------------------------------------------------
+    # Layer 1: fall recovery
+    #
+    # Empty `self._recovery_slots` switches this layer off, which is exactly what
+    # a self-recovering locomotion slot asks for: its own policy keeps running
+    # through a fall, so there is no episode to hand over.
+
+    def _route_recovery(self, obs: Observation) -> str | None:
+        slot = self._first_installed(self._recovery_slots)
+        if slot is None:
+            return None
+
+        if self._engaged == slot:
+            if getattr(self._moves[slot], "finished", False):
+                self._release(slot, obs)
+                self._retry_after_s = obs.robot_state.time_s + RECOVERY_RETRY_DELAY_S
+                return None
+            return slot
+
+        if obs.robot_state.time_s < self._retry_after_s:
+            return None  # between two attempts on a duck that stays down
+        if self._take_request(obs, slot):
+            return self._engage(slot)
+        if self._is_fallen(obs) and not self._episode_allows_inversion():
+            return self._engage(slot)
+        return None
+
+    # ------------------------------------------------------------------
+    # Layer 2: one-shot gestures
+
+    def _route_gesture(self, obs: Observation) -> str | None:
+        if self._engaged is not None and self._engaged not in self._episodic_slots:
+            return None  # a recovery owns the pipeline: no new gesture
+        for slot in self._episodic_slots:
+            if not self._is_installed(slot):
+                continue
+            if self._engaged == slot:
+                if getattr(self._moves[slot], "finished", False):
+                    self._release(slot, obs)
+                    return None
+                return slot
+            if self._take_request(obs, slot):
+                return self._engage(slot)
+        return None
+
+    # ------------------------------------------------------------------
+    # Layer 3: locomotion (walk / idle posture)
+
+    def _route_locomotion(self, obs: Observation) -> str | None:
+        if not self._slots:
+            return None
+
+        velocity = obs.user_input.velocity
+        magnitude = math.sqrt(
+            velocity.get("vx", 0.0) ** 2
+            + velocity.get("vy", 0.0) ** 2
+            + velocity.get("vtheta", 0.0) ** 2
+        )
+
+        walking = self._slots[0]
+        standing = self._first_installed(self._idle_slots)
+        if standing is None:
+            standing = self._slots[1] if len(self._slots) > 1 else walking
+        desired = standing if magnitude <= self._threshold else walking
+        if not self._is_installed(desired):
+            desired = walking  # policy file missing: keep the slot that can run
+
+        if desired == self._selected:
+            self._candidate = None
+            self._candidate_ticks = 0
+        else:
+            if desired != self._candidate:
+                self._candidate = desired
+                self._candidate_ticks = 0
+            self._candidate_ticks += 1
+            # Handing back to walk is immediate; settling into stand needs the dwell.
+            to_walk = desired == walking
+            if self._selected is None or to_walk or self._candidate_ticks >= self._dwell_ticks:
+                self._selected = desired
+                self._candidate = None
+                self._candidate_ticks = 0
+        return self._selected
+
+    # ------------------------------------------------------------------
+    # Helpers
+
+    def _publish(self, active: set[str], chosen: str | None) -> None:
+        """Rewrite the policy part of active_moves for this tick."""
+        active.difference_update(self._all_slots)
+        if chosen is None:
+            return
+        # Mutual exclusion: a slot only starts once every other policy slot has
+        # released the command pipeline, and never on top of its own still
+        # unwinding STOPPING transition.
+        for slot in self._all_slots:
+            if slot not in self._moves:
+                continue  # a configured slot that was never trained cannot run
+            state = self._moves[slot].state
+            if slot == chosen:
+                if state == MoveState.STOPPING:
+                    return
+            elif state != MoveState.INACTIVE:
+                return
+        active.add(chosen)
+
+    def _engage(self, slot: str) -> str:
+        """Latch an episode above the locomotion layer."""
+        if self._engaged != slot:
+            # Forget the dwell state: the decision after the episode is fresh.
+            self._selected = None
+            self._candidate = None
+            self._candidate_ticks = 0
+        self._engaged = slot
+        return slot
+
+    def _release(self, slot: str, obs: Observation) -> None:
+        self._engaged = None
+        # Requests accumulated during the episode are dropped: one press, one
+        # gesture, and a recovery never replays because the duck was down twice.
+        self._seen_requests[slot] = int(obs.user_input.gesture_requests.get(slot, 0))
+
+    def _take_request(self, obs: Observation, slot: str) -> bool:
+        """True once per gesture request (a monotonic counter from the input)."""
+        count = int(obs.user_input.gesture_requests.get(slot, 0))
+        seen = self._seen_requests.get(slot, 0)
+        self._seen_requests[slot] = count
+        return count > seen
+
+    def _sync_requests(self, obs: Observation) -> None:
+        for slot in self._episodic_slots + self._recovery_slots:
+            self._seen_requests[slot] = int(obs.user_input.gesture_requests.get(slot, 0))
+
+    def _is_fallen(self, obs: Observation) -> bool:
+        """Trunk past the recovery gate: on the back, chest or side.
+
+        Deliberately tighter than the walk policy's own freeze, so a deliberate
+        ground-pick bow never triggers a recovery.
+        """
+        gravity = trunk_projected_gravity(obs)
+        return gravity is not None and gravity[2] > self._fall_gravity_z
+
+    def _episode_allows_inversion(self) -> bool:
+        """True while an engaged gesture is expected to pass the fall gate.
+
+        A roulade tips the trunk upside down on purpose; preempting it with the
+        recovery would cut the roll in half and hand the pipeline to a policy
+        that never saw that observation. The gate lives in the slot's command
+        profile (CommandProfile.inverted_gravity_z), so a gesture that only ever
+        bows stays preemptible, and the explicit standup request stays available
+        as the escape hatch. A failed roll still reaches the recovery as soon as
+        its own timeout releases the slot.
+        """
+        if self._engaged is None or self._engaged not in self._episodic_slots:
+            return False
+        profile = getattr(self._moves[self._engaged], "profile", None)
+        return getattr(profile, "inverted_gravity_z", None) is not None
+
+    def _first_installed(self, slots: tuple[str, ...]) -> str | None:
+        for slot in slots:
+            if self._is_installed(slot):
+                return slot
+        return None
+
+    def _is_installed(self, slot: str) -> bool:
+        cached = self._installed.get(slot)
+        if cached is None:
+            move = self._moves[slot]
+            name = getattr(move, "policy_name", None)
+            cached = name is None or PolicyMove.is_installed(name)
+            self._installed[slot] = cached
+        return cached
 
 
 class Scheduler:
@@ -39,6 +355,8 @@ class Scheduler:
         stop_flag_path: str = "/tmp/microduck_scheduler.stop",
         input_source: Optional[InputSource] = None,
         moves: Optional[dict[str, Move]] = None,
+        policy_slots: tuple[str, ...] = POLICY_SLOTS,
+        head_sequencer: "HeadBehaviorSequencer | None" = None,
     ):
         self.dt = 1.0 / frequency_hz
         self.controller = controller
@@ -49,11 +367,19 @@ class Scheduler:
         self.observer = Observer(self.controller)
 
         # All moves are registered here. They only run when activated via user_input.active_moves.
+        # Every RL slot shares one PolicyMove class and differs only by policy file and command
+        # profile; PolicyRouter picks which one is active (and only registers the slots whose
+        # policy file was trained and installed).
         self.registered_moves: dict[str, Move] = moves if moves is not None else {
             "head": RotateHeadMove(),
             "squat": SquatMove(),
-            "walk": WalkMove(),
+            **build_policy_moves(controller),
         }
+
+        # Head idle glances / emotion keyframes: produces the 4D head_pose command
+        # slot read by the policies, and emits no motor targets, so it always runs.
+        self.head_behavior = head_sequencer if head_sequencer is not None else get_sequencer()
+        self.policy_router = PolicyRouter(self.registered_moves, slots=policy_slots)
 
         self.loop_start_time = time.perf_counter()
         self._serial_errors = 0
@@ -96,6 +422,11 @@ class Scheduler:
                 user_input = self.input_source.read() if self.input_source else UserInput()
                 user_input.velocity = scale_velocity(user_input.velocity)
                 obs = Observation(robot_state=robot_state, user_input=user_input)
+
+                # Advance the head command slot before any move reads it, then let
+                # the router decide which RL policy slot owns the command pipeline.
+                self.head_behavior.update(obs)
+                self.policy_router.route(obs)
 
                 imu_status_getter = getattr(self.controller, "get_imu_status", None)
                 if callable(imu_status_getter):

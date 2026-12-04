@@ -80,6 +80,8 @@ def summarize(samples: list[dict[str, Any]]) -> dict[str, Any]:
         ("gyro", 3),
         ("acc", 3),
         ("projected_gravity", 3),
+        # Trunk-frame gyro: what the 61D policy contract actually feeds the network.
+        ("gyro_trunk", 3),
         ("euler_raw_deg", 3),
         ("euler_body_deg", 3),
     )
@@ -116,6 +118,7 @@ def collect_pose(
         quat_raw = tuple(float(v) for v in snap.quat)
         quat_body = imu_quat_to_body(quat_raw)
         projected_gravity = quat_apply_inverse(quat_body, (0.0, 0.0, -1.0))
+        gyro_trunk = quat_apply_inverse(IMU_MOUNT_QUAT, tuple(float(v) for v in snap.gyro))
         samples.append(
             {
                 "t_s": now_s,
@@ -128,6 +131,7 @@ def collect_pose(
                 "gyro": [float(v) for v in snap.gyro],
                 "acc": [float(v) for v in snap.acc],
                 "projected_gravity": [float(v) for v in projected_gravity],
+                "gyro_trunk": [float(v) for v in gyro_trunk],
                 "euler_raw_deg": list(quat_to_euler_deg(quat_raw)),
                 "euler_body_deg": list(quat_to_euler_deg(quat_body)),
             }

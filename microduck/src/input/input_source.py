@@ -14,6 +14,33 @@ class UserInput:
     active_moves: set[str] = field(default_factory=set)
     velocity: dict[str, float] = field(default_factory=lambda: {"vx": 0.0, "vy": 0.0, "vtheta": 0.0})
     show_imu: bool = False
+    # Held posture request for the sitstand policy: False = STAND, True = SIT.
+    # The slot writes it as the binary flag the task was trained on, so nothing
+    # else has to ramp it (the network produces the ~2 s glide itself).
+    posture_sit: bool = False
+    # One-shot gesture requests, as monotonic counters per policy slot (e.g.
+    # {"groundpick": 3}). A counter that grew since the previous tick means "run
+    # the gesture once more": the router consumes it and never replays a stale
+    # press, and an agent can drive the same gestures without toggling any move.
+    gesture_requests: dict[str, int] = field(default_factory=dict)
+
+
+def request_gesture(state: UserInput, slot: str) -> int:
+    """Register one gesture request on ``state`` and return the new counter."""
+    count = int(state.gesture_requests.get(slot, 0)) + 1
+    state.gesture_requests[slot] = count
+    return count
+
+
+def copy_user_input(state: UserInput) -> UserInput:
+    """Snapshot an input source's mutable state for one scheduler tick."""
+    return UserInput(
+        active_moves=set(state.active_moves),
+        velocity=dict(state.velocity),
+        show_imu=state.show_imu,
+        posture_sit=state.posture_sit,
+        gesture_requests=dict(state.gesture_requests),
+    )
 
 
 def scale_velocity(velocity: dict[str, float]) -> dict[str, float]:

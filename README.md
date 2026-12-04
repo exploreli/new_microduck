@@ -1,19 +1,9 @@
 # Microduck
 
-<p align="center">
-  <img src="docs/assets/cad-exploded.gif" alt="Microduck 结构爆炸图" width="560">
-</p>
-<p align="center">
-  <img src="docs/assets/real-robot.gif" alt="Microduck 人机互动" width="560">
-</p>
-<p align="center">
-  <img src="docs/assets/real-walk.gif" alt="Microduck 实机行走" width="560">
-</p>
-
 Microduck 是一个小型双足机器人项目，包含两部分：
 
-- `microduck/`: Raspberry Pi Zero 2 W 上运行的部署代码，负责读取 IMU、读取手柄/键盘输入、驱动 Dynamixel 舵机，并加载 ONNX 行走策略。
-- `mjlab_microduck/`: 基于 MuJoCo/MjLab 的强化学习训练环境，用来训练并导出 `walk.onnx`。
+- `microduck/`: Raspberry Pi Zero 2 W 上运行的部署代码，负责读取 IMU、读取手柄/键盘输入、驱动 Dynamixel 舵机，并按 61D 观测契约加载 ONNX 策略（行走 / 站立 / 坐下 / 拾取 / 摔倒自愈 / 翻滚 / 右脚踢球 / 左脚踢球 / 会自愈的行走）。
+- `mjlab_microduck/`: 基于 MuJoCo/MjLab 的强化学习训练环境，对应 9 个训练任务，分别导出 `walk.onnx`、`stand.onnx`、`sitstand.onnx`、`groundpick.onnx`、`standup.onnx`、`roulade.onnx`、`ballkick.onnx`、`ballkick_left.onnx`、`velstand.onnx`；另有 5 个 `*-Rough-Microduck` 变体在生成地面上重训其中 5 个任务，导出的文件完全相同。左右脚踢球是两个独立任务（`Mjlab-BallKick-Right/Left-Microduck`），因为 61D 观测里没有任何一项能表达“用哪条腿”，脚只存在于权重中；`Mjlab-BallKick-Microduck` 保留为右脚的别名。
 
 本 README 面向装机和第一次运行：准备硬件、接线、刷写 `microduck.img.xz`、初始化 Wi-Fi、SSH 登录、运行模型，以及后续更新代码。3D打印的文件在项目中。
 
@@ -32,8 +22,17 @@ Microduck 是一个小型双足机器人项目，包含两部分：
 - 默认用户 `user`。
 - 部署目录 `~/microduck`。
 - Python 虚拟环境 `~/microduck/.venv`。
-- 行走模型 `~/microduck/src/agents/walk.onnx`。
+- 行走模型 `~/microduck/src/agents/walk.onnx`（必需），以及可选的 `stand.onnx` / `sitstand.onnx` / `groundpick.onnx` / `standup.onnx`。当前镜像只放了这 5 个已训练完成的模型；`roulade.onnx` / `ballkick.onnx` / `ballkick_left.onnx` / `velstand.onnx` 只是已接好的槽位，训练后放进去才会生效。
 - 无头手柄服务 `microduck-gamepad.service`，可开机后用手柄启动模型。
+
+> **观测契约已升级为 61D**：IMU 观测改到 trunk 机体帧，命令扩展到 13 维（`twist(3) + head_pose(4) + body_pose(6)`）。
+> 旧镜像自带的 51D `walk.onnx` 会被运行时代码直接拒绝加载，需要按 [mjlab_microduck/README.md](mjlab_microduck/README.md) 重新训练 `walk.onnx`（可选再训练 `stand.onnx`）后替换。
+> 契约同时带来两个新能力：零速度指令自动切到站立策略，头部 idle 张望与 `yes` / `no` / `curious` 情绪动作。
+>
+> **坐下 / 拾取 / 摔倒自愈 / 翻滚 / 左右脚踢球 / 自愈式行走都是新增任务，只多了一步“代码 + 重训”**：部署侧的命令模式、路由优先级、键盘/手柄按钮已经完成，只要把训练好的
+> `sitstand.onnx` / `groundpick.onnx` / `standup.onnx` / `roulade.onnx` / `ballkick.onnx` / `ballkick_left.onnx` / `velstand.onnx` 放进 `microduck/src/agents/` 并 `make sync`，对应动作自动生效。
+> 没有放入的文件不会注册为槽位，因此部分训练的鸭子仍然可以正常行走和站立。
+> 唯一例外是 `velstand.onnx`：它是“走路 + 自愈”合一的网络，装上后会把 `walk.onnx` 和 `standup.onnx` 一起顶掉（详见下文路由表）。
 
 当前预构建镜像：
 
@@ -326,18 +325,44 @@ PYTHONPATH=src .venv/bin/python src/main.py
 1. 打开舵机扭矩。
 2. 平滑回到 neutral pose。
 3. 读取键盘或手柄输入。
-4. 加载 `src/agents/walk.onnx` 行走策略。
+4. 按文件名加载 `src/agents/` 下存在的 ONNX 策略槽（`walk` / `velstand` / `stand` / `sitstand` / `groundpick` / `roulade` / `ballkick` / `ballkick_left` / `standup`）。
+
+`v` 打开的是 RL 策略总开关。开启后路由分三层，优先级从高到低：
+
+| 层 | 槽位 | 选中条件 | 交出条件 |
+| :--- | :--- | :--- | :--- |
+| 摔倒自愈 | `standup.onnx` | trunk 倾角超过 ~78°，或手动按 `u` / `GUIDE` | 回到 ~25° 以内并站稳 0.5 s；否则 8 s 超时后歇 1 s 重试 |
+| 手势 | `groundpick.onnx` / `roulade.onnx` / `ballkick.onnx` / `ballkick_left.onnx` | 分别按 `p` / `r` / `k` / `l`（手柄 `R3` / `START` / `RT` / `LT`）请求 | 拾取：一个 5 s 相位周期跑完，最长 7 s 强制结束；翻滚：真正翻过去之后回到 ~25° 并站稳，最长 7 s；两只脚踢球：共用同一个固定 2 s 时间窗 |
+| 静止 / 行走 | `sitstand.onnx`（优先）或 `stand.onnx`，`walk.onnx` | 速度指令归零持续约 0.5 s 进入静止槽；重新给速度立即回到 walk | 持续持有，直到指令变化或手势/自愈抢占 |
+
+只有 `walk.onnx` / `stand.onnx` 时，行为与升级前一致（静止切到 stand）。装了 `sitstand.onnx` 后，它的 posture flag `0` 就是 stand 训练时用的全零指令，因此自动接管静止分支，`stand.onnx` 降为回退。
+
+装了 `velstand.onnx` 后，第一行和第三行同时被替换：这个网络把“走路”和“从摔倒里爬起来”训成了同一个策略，所以它独占行走分支和静止分支（速度指令为 0 就是“站在这里”），recovery 层整体关闭，`u` / `GUIDE` 也不再有效果。手势层不受影响，翻滚、拾取、两只脚的踢球照旧。逃生阀是 `v` 总开关。理由写在 `constants.SELF_RECOVERING_POLICY_SLOTS`：`last_action` 是这个网络自己的历史，自愈做到一半交给别的策略，等于交给一个从没见过这种观测的网络。
 
 键盘控制：
 
 | 按键 | 功能 |
 | :--- | :--- |
-| `v` | 开启/关闭行走 |
+| `v` | 开启/关闭 RL 策略总开关 |
 | 方向键上/下 | 前进/后退 |
 | 方向键左/右 | 左右转向 |
 | `x` | 速度归零 |
+| `c` | 坐下 / 站起（需 `sitstand.onnx`） |
+| `p` | 执行一次拾取（ground pick）手势（需 `groundpick.onnx`） |
+| `r` | 执行一次翻滚（roulade）手势（需 `roulade.onnx`） |
+| `k` | 执行一次右脚踢球（ball kick）手势（需 `ballkick.onnx`） |
+| `l` | 执行一次左脚踢球（ball kick）手势（需 `ballkick_left.onnx`） |
+| `u` | 立即请求一次摔倒自愈（需 `standup.onnx`；装了 `velstand.onnx` 时无效） |
+| `1` / `2` / `3` | 播放头部情绪动作 `yes` / `no` / `curious` |
+| `g` | 开启/关闭头部 idle 张望 |
 | `i` | 显示/隐藏 IMU 信息 |
 | `q` | 停止控制循环 |
+
+`c` 是保持型状态（坐下后会一直坐着），`p` / `r` / `k` / `l` / `u` 是一次性请求：机器人当前正做手势时，新请求不会插队，而是排队等当前手势做完；自愈层总是可以插手势的队，反过来自愈期间不接受新手势。几个手势同时在排时按注册顺序 `groundpick` → `roulade` → `ballkick` → `ballkick_left` 执行；关掉 `v` 会把排队中的请求直接丢掉。走路时按 `c` 不会立刻坐下：posture 标志先记下来，等速度归零、静止槽接管后才执行。
+
+`groundpick.onnx` / `roulade.onnx` / `ballkick.onnx` / `ballkick_left.onnx` 训练时把 `head_pose(4)` 填充为恒零，所以这四个槽运行时不会把 idle 张望写进头部——喙部动作、翻滚支点、踢球本身就是任务的一部分。
+
+踢球槽没有可观测的结束条件：真机没有球传感器，网络也看不到球（只有 critic 看），61D 观测里没有任何一项说“球已经离开脚了”，所以唯一退出方式就是时间窗（`KICK_WINDOW_S = 2.0`）。这是一个调参旋钮而不是契约数字：比训练好的检查点实际摆腿延迟短就会踢空。两只脚共用同一个命令画像（`BALLKICK_LEFT_COMMAND_PROFILE` 就是 `BALLKICK_COMMAND_PROFILE` 这个对象本身）：换脚换的是网络，窗长、头指令、跌倒门限这些画像字段都与脚无关，分别调参只会让两次踢球在一个谁也都看不见的维度上不一样。
 
 ### 远程 SSH 运行
 
@@ -403,13 +428,25 @@ quit
 | 操作 | 功能 |
 | :--- | :--- |
 | 按住 `START` 2 秒 | 启动控制循环 |
-| `A` | 开启/关闭行走 |
+| `A` | 开启/关闭 RL 策略总开关 |
 | 左摇杆 | 前后/左右速度 |
 | 右摇杆左右 | 原地或行进中转向 |
+| `L3`（左摇杆按下） | 坐下 / 站起（需 `sitstand.onnx`） |
+| `R3`（右摇杆按下） | 执行一次拾取（ground pick）手势（需 `groundpick.onnx`） |
+| `START` | 执行一次翻滚（roulade）手势（需 `roulade.onnx`） |
+| `RT`（右扳机） | 执行一次右脚踢球（ball kick）手势（需 `ballkick.onnx`） |
+| `LT`（左扳机） | 执行一次左脚踢球（ball kick）手势（需 `ballkick_left.onnx`） |
+| `GUIDE`（Xbox 键） | 立即请求一次摔倒自愈（需 `standup.onnx`；装了 `velstand.onnx` 时无效） |
+| `X` / `Y` / `LB` | 播放头部情绪动作 `yes` / `no` / `curious` |
+| `RB` | 开启/关闭头部 idle 张望 |
 | `B` | 停止控制循环 |
 | 同时按住左右扳机 2 秒 | 安全关机 |
 
 手柄连接时，服务会关闭 Wi-Fi 以改善 2.4GHz 蓝牙稳定性。需要 SSH 时，先关闭手柄，Wi-Fi 会自动恢复。
+
+`START`、`RT` 和 `LT` 是深思后的选择，不是空闲位：手柄事件循环只上报**按键按下**（`JS_EVENT_BUTTON` value=1）、从不上报抬起，所以无法实现“按住 GUIDE 的二级按键”；而等五个手势都绑上去之后，XBOX 面板按键已经全部占用（`B` 是停止、`BACK` 是 IMU 显示，其余是移动 / 情绪 / posture / idle），只余 `START` 一个自由按键，因此两只脚的踢球一边一个扳机（输入层支持扳机绑手势，参考实现也是在扳机上请技能）。
+
+绑在扳机上不会和安全关机冲突：两个扳机长按关机是启动守护进程在**待机态**（控制循环没在跑）读的，一旦循环启动，守护进程就不再看手柄事件，扳机轴只给循环里的 `GamepadInputSource` 用于两只脚踢球的上升沿。
 
 ## 常用命令
 
@@ -420,6 +457,7 @@ quit
 | `make sync` | 同步本地部署代码到 Pi 的 `~/microduck`。 |
 | `make setup` | 同步代码并在 Pi 上执行 `uv sync --frozen`。改依赖后使用。 |
 | `make run` | 同步并启动控制循环。 |
+| `make test` | 运行 61D 观测契约单测（不需要机器人和仿真）。 |
 | `make stop` | 停止控制循环。 |
 | `make shutdown` | 安全关闭 Pi。 |
 | `make imu` | 查看 IMU/gyro 数据。 |
@@ -433,8 +471,21 @@ quit
 训练仓 `mjlab_microduck/` 导出的 ONNX 模型应放到：
 
 ```bash
-microduck/src/agents/walk.onnx
+microduck/src/agents/walk.onnx           # Mjlab-Velocity-Microduck 训练结果
+microduck/src/agents/velstand.onnx       # Mjlab-VelStand-Microduck 训练结果（可选，会顶替 walk + standup）
+microduck/src/agents/stand.onnx          # Mjlab-Stand-Microduck 训练结果（可选）
+microduck/src/agents/sitstand.onnx       # Mjlab-SitStand-Microduck 训练结果（可选）
+microduck/src/agents/groundpick.onnx     # Mjlab-GroundPick-Microduck 训练结果（可选）
+microduck/src/agents/standup.onnx        # Mjlab-StandUp-Microduck 训练结果（可选）
+microduck/src/agents/roulade.onnx        # Mjlab-Roulade-Microduck 训练结果（可选）
+microduck/src/agents/ballkick.onnx       # Mjlab-BallKick-Right-Microduck 训练结果（可选，右脚）
+microduck/src/agents/ballkick_left.onnx  # Mjlab-BallKick-Left-Microduck 训练结果（可选，左脚）
 ```
+
+九个模型共用 61D 观测契约，运行时按文件名加载：缺哪个文件就不注册哪个槽位，因此只装 `walk.onnx` 也能跑。`walk.onnx` / `stand.onnx` / `sitstand.onnx` / `groundpick.onnx` / `standup.onnx` 已经在本仓库训练完成并随镜像发布，`velstand.onnx` / `roulade.onnx` / `ballkick.onnx` / `ballkick_left.onnx` 只是接好的槽位，需要你自己跑训练才会出现。
+加载时会校验输入维度和 `joint_names` 元数据；51D 旧模型会直接报错，不会带病运行。
+
+两只脚的踢球不会互相补位：右脚网络只打右脚一侧的球，左脚网络只打左脚一侧的球，没装 `ballkick_left.onnx` 时按 `l` / `LT` 什么也不会发生（槽位未注册）。真机上球得自己摆到对应那一侧：训练时的出生点是躯干中心往前 9 cm、踢球脚那一侧偏移 4.2 cm（带 1.5 cm 摆放噪声），左右完全对称。
 
 更新后同步：
 
@@ -443,7 +494,7 @@ cd microduck
 make sync
 ```
 
-下一次运行会加载新的 `walk.onnx`。
+下一次运行会加载新的 `walk.onnx` / `velstand.onnx` / `stand.onnx` / `sitstand.onnx` / `groundpick.onnx` / `standup.onnx` / `roulade.onnx` / `ballkick.onnx` / `ballkick_left.onnx`。
 
 ## 重新制作发布镜像
 
@@ -462,15 +513,11 @@ make sync
    - cloud-init 状态。
    - shell history、日志、apt 缓存。
 5. 重置 `bootfs/network-config` 为占位模板。
-6. 确认 `~/microduck/src/agents/walk.onnx`、`.venv`、`microduck-gamepad.service` 都存在。
+6. 确认 `~/microduck/src/agents/` 下的模型（至少 `walk.onnx`，以及训练过的 `velstand.onnx` / `stand.onnx` / `sitstand.onnx` / `groundpick.onnx` / `standup.onnx` / `roulade.onnx` / `ballkick.onnx` / `ballkick_left.onnx`）、`.venv`、`microduck-gamepad.service` 都存在。
 7. 用 PiShrink 压缩生成 `microduck.img.xz`。
 8. 计算 SHA256，并把校验值记录到 README 或 Release 说明里。
 
-本仓库已有详细步骤：
-
-```bash
-microduck/docs/dev/clone_sd.md
-```
+详细步骤在上游完整仓库的 `microduck/docs/dev/clone_sd.md`；本教程仓库精简时删掉了 `microduck/docs/`，因此这个文件不在仓库里，需要去上游仓库取。
 
 ## 目录结构
 
@@ -485,11 +532,21 @@ microduck/docs/dev/clone_sd.md
 │   │   ├── robot_controller.py
 │   │   ├── imu_reader.py
 │   │   ├── agents/walk.onnx
-│   │   └── moves/walk.py
-│   ├── systemd/
-│   └── docs/
+│   │   ├── agents/velstand.onnx
+│   │   ├── agents/stand.onnx
+│   │   ├── agents/sitstand.onnx
+│   │   ├── agents/groundpick.onnx
+│   │   ├── agents/standup.onnx
+│   │   ├── agents/roulade.onnx
+│   │   ├── agents/ballkick.onnx
+│   │   ├── agents/ballkick_left.onnx
+│   │   └── moves/policy_move.py
+│   ├── tests/test_61d_contract.py
+│   └── systemd/
 └── mjlab_microduck/
     ├── src/mjlab_microduck/
+    ├── scripts/
+    ├── tests/test_61d_obs_contract.py
     └── logs/
 ```
 
@@ -535,8 +592,10 @@ ssh-keygen -R <IP>
 
 - 左右腿舵机 ID 没有装反。
 - 膝盖 offset 与实际装配一致。
-- IMU 安装方向正确。
-- `walk.onnx` 是当前硬件对应的模型。
+- IMU 安装方向正确（`IMU_MOUNT_QUAT` 对应 trunk→sensor 安装旋转）。
+- `walk.onnx` 是当前硬件、且是 61D 契约下训练的模型。
+
+真的倒了：装了 `standup.onnx` 后，倾角超过 ~78° 会自动进入自愈层尝试爬起（也可以按 `u` / `GUIDE` 手动触发）；装了 `velstand.onnx` 时不需要这一层，走路网络自己会爬起来；两者都没装时需要手动扶起。
 
 ## 安全提示
 
@@ -544,6 +603,7 @@ ssh-keygen -R <IP>
 - 不要在桌边或高处测试。
 - 不要在电池低电压时长时间运行。
 - 不要直接断电，先执行 `make shutdown` 或手柄安全关机。
+- 机器人倒下后先确认它不再抽动，再手动扶起或按 `u` / `GUIDE` 请求自愈；不要在高处让自愈动作自由发挥。
 - 充电和上电前检查短路、极性和焊点绝缘。
 
 ---
@@ -564,8 +624,8 @@ Microduck is a compact biped robot project. This repository presents one practic
 
 The project contains two main parts:
 
-- `microduck/`: deployment code for the Raspberry Pi Zero 2 W. It reads the IMU, reads keyboard or gamepad commands, drives Dynamixel servos, and loads the ONNX walking policy.
-- `mjlab_microduck/`: reinforcement learning training environment based on MuJoCo/MjLab. It is used to train and export `walk.onnx`.
+- `microduck/`: deployment code for the Raspberry Pi Zero 2 W. It reads the IMU, reads keyboard or gamepad commands, drives Dynamixel servos, and loads the ONNX policies through the shared 61D observation contract (walk / velstand / stand / sitstand / ground pick / roulade / right-foot kick / left-foot kick / standup).
+- `mjlab_microduck/`: reinforcement learning training environment based on MuJoCo/MjLab. It registers nine tasks, exporting `walk.onnx`, `velstand.onnx`, `stand.onnx`, `sitstand.onnx`, `groundpick.onnx`, `standup.onnx`, `roulade.onnx`, `ballkick.onnx` and `ballkick_left.onnx`; five further `*-Rough-Microduck` ids retrain five of them on generated terrain and export exactly the same files. The two kicking feet are two separate tasks (`Mjlab-BallKick-Right/Left-Microduck`) because nothing in the 61D observation can say which leg should kick — the foot lives in the weights only; `Mjlab-BallKick-Microduck` stays registered as an alias of the right foot.
 
 This README covers the full first-time workflow: hardware, wiring, flashing `microduck.img.xz`, Wi-Fi setup, first SSH login, first run, day-to-day usage, and rebuilding a release image.
 
@@ -582,8 +642,15 @@ The current release image includes:
 - Default user `user`.
 - Deployment directory `~/microduck`.
 - Python virtual environment `~/microduck/.venv`.
-- Walking model `~/microduck/src/agents/walk.onnx`.
+- Walking model `~/microduck/src/agents/walk.onnx`, plus the optional `stand.onnx` / `sitstand.onnx` / `groundpick.onnx` / `standup.onnx`. The image ships those five trained models only; `roulade.onnx` / `ballkick.onnx` / `ballkick_left.onnx` / `velstand.onnx` are wired slots that stay dormant until you train them and drop the files in.
 - Headless gamepad service `microduck-gamepad.service`, so the walking controller can be started from a gamepad after boot.
+
+> **The observation contract is now 61D**: the IMU terms moved to the trunk body frame and the command block grew to 13 dims (`twist(3) + head_pose(4) + body_pose(6)`).
+> The 51D `walk.onnx` shipped in the old image is rejected at load time; retrain it following [mjlab_microduck/README.md](mjlab_microduck/README.md) and drop the new file in place (`stand.onnx` is optional).
+> The new contract also unlocks two behaviours: an automatic switch to the standing policy when the velocity command returns to zero, and head idle glances plus `yes` / `no` / `curious` emotion keyframes.
+>
+> **Sitting, the ground-pick bow, fall recovery, the roulade, both kicks and self-recovering walking are new tasks that only need a retrain**: the deployment side is already done — command profiles, router priorities, keyboard and gamepad buttons. Drop the trained `sitstand.onnx` / `groundpick.onnx` / `standup.onnx` / `roulade.onnx` / `ballkick.onnx` / `ballkick_left.onnx` / `velstand.onnx` into `microduck/src/agents/`, run `make sync`, and the actions come alive. A missing file simply does not register its slot, so a partially trained duck still walks and stands.
+> The one exception is `velstand.onnx`: it is walking and fall recovery in a single network, so installing it replaces `walk.onnx` *and* `standup.onnx` (see the routing table below).
 
 Current prebuilt image:
 
@@ -886,18 +953,44 @@ On startup, the program will:
 1. Enable servo torque.
 2. Smoothly move to the neutral pose.
 3. Read keyboard or gamepad input.
-4. Load `src/agents/walk.onnx`.
+4. Load whichever ONNX policy slots exist in `src/agents/` (`walk`, `velstand`, `stand`, `sitstand`, `groundpick`, `roulade`, `ballkick`, `ballkick_left`, `standup`), by file name.
+
+`v` is the master switch for the RL policies. Once it is on, the router works in three layers, highest priority first:
+
+| Layer | Slot | Engaged when | Released when |
+| :--- | :--- | :--- | :--- |
+| Fall recovery | `standup.onnx` | the trunk tilts past ~78°, or `u` / `GUIDE` is pressed | upright within ~25° and settled for 0.5 s; otherwise an 8 s timeout, then a 1 s pause and a new attempt |
+| Gesture | `groundpick.onnx` / `roulade.onnx` / `ballkick.onnx` / `ballkick_left.onnx` | `p` / `r` / `k` / `l` (pad: `R3` / `START` / `RT` / `LT`) requests it | bow: one 5 s phase cycle plays out, hard stop after 7 s; roll: actually goes over and comes back inside ~25° and settles, hard stop after 7 s; either foot's kick: the SAME fixed 2 s window |
+| Idle / locomotion | `sitstand.onnx` (preferred) or `stand.onnx`, and `walk.onnx` | the velocity command has been zero for ~0.5 s, straight back to `walk.onnx` on any new command | held until the command changes or a gesture / recovery preempts it |
+
+With only `walk.onnx` / `stand.onnx` installed the behaviour is exactly what it was before: idle switches to `stand.onnx`. Installing `sitstand.onnx` takes that branch over, because its posture flag `0` *is* the all-zero command `stand.onnx` was trained on, which demotes `stand.onnx` to a fallback.
+
+Installing `velstand.onnx` replaces rows 1 and 3 at the same time. That network was trained to walk AND to get back up, so it owns both the locomotion branch and the idle branch (a zero velocity command means "stand here"), the recovery layer switches off entirely, and `u` / `GUIDE` stops doing anything. The gesture layer is untouched — rolls, bows and both kicks still play on request. The escape hatch is the `v` master switch. The reason is in `constants.SELF_RECOVERING_POLICY_SLOTS`: `last_action` is that network's own history, so handing a half-finished recovery to a policy that never saw this observation is worse than letting it finish.
 
 Keyboard controls:
 
 | Key | Action |
 | :--- | :--- |
-| `v` | Toggle walking |
+| `v` | Toggle the RL policies (master switch) |
 | Up/down arrows | Forward/backward |
 | Left/right arrows | Turn left/right |
 | `x` | Zero velocity |
+| `c` | Sit down / stand up (needs `sitstand.onnx`) |
+| `p` | One ground-pick bow cycle (needs `groundpick.onnx`) |
+| `r` | One roulade (needs `roulade.onnx`) |
+| `k` | One right-foot ball kick (needs `ballkick.onnx`) |
+| `l` | One left-foot ball kick (needs `ballkick_left.onnx`) |
+| `u` | Request a fall-recovery attempt right away (needs `standup.onnx`; inert while `velstand.onnx` is installed) |
+| `1` / `2` / `3` | Play the head emotion `yes` / `no` / `curious` |
+| `g` | Toggle head idle look-around |
 | `i` | Show/hide IMU status |
 | `q` | Stop the control loop |
+
+`c` is a held state (the duck stays sitting until you press it again), `p` / `r` / `k` / `l` / `u` are one-shot requests: a gesture requested while a gesture is playing does not cut in line, it waits its turn, while the recovery layer always may preempt a gesture — and no gesture is accepted while a recovery owns the pipeline. Several pending gestures run in registration order, `groundpick` → `roulade` → `ballkick` → `ballkick_left`. Turning `v` off drops whatever was queued instead of banking it. Pressing `c` while walking does not sit immediately: the posture flag is remembered and applied once the velocity returns to zero and the idle slot takes over.
+
+`groundpick.onnx`, `roulade.onnx`, `ballkick.onnx` and `ballkick_left.onnx` were all trained with the `head_pose(4)` slot padded with zeros, so the runtime writes no idle glances into the head while one of those slots owns the pipeline — the bill, the head-as-pivot roll and the kick *are* the task.
+
+The kick slot has no observable end: the printed duck has no ball sensor and the actor never sees the ball (only the critic does), so nothing in the 61D observation says "the ball is gone". The only exit is the clock (`KICK_WINDOW_S = 2.0`). That makes it a tuning knob, not a contract number — set it below the checkpoint's real swing latency and the kick whiffs. Both feet share ONE command profile (`BALLKICK_LEFT_COMMAND_PROFILE` *is* the `BALLKICK_COMMAND_PROFILE` object): switching feet switches networks, while the window, the head command and the fall gate are foot-independent, so retuning them separately would make the two kicks differ on something neither the operator nor the network can see.
 
 ### Remote SSH
 
@@ -963,13 +1056,25 @@ The image already enables the headless gamepad service. After boot:
 | Action | Function |
 | :--- | :--- |
 | Hold `START` for 2 seconds | Start the control loop |
-| `A` | Toggle walking |
+| `A` | Toggle the RL policies (master switch) |
 | Left stick | Forward/backward and lateral velocity |
 | Right stick left/right | Turning |
+| `L3` (left stick pressed) | Sit down / stand up (needs `sitstand.onnx`) |
+| `R3` (right stick pressed) | One ground-pick bow cycle (needs `groundpick.onnx`) |
+| `START` | One roulade (needs `roulade.onnx`) |
+| `RT` (right trigger) | One right-foot ball kick (needs `ballkick.onnx`) |
+| `LT` (left trigger) | One left-foot ball kick (needs `ballkick_left.onnx`) |
+| `GUIDE` (Xbox button) | Request a fall-recovery attempt right away (needs `standup.onnx`; inert while `velstand.onnx` is installed) |
+| `X` / `Y` / `LB` | Play the head emotion `yes` / `no` / `curious` |
+| `RB` | Toggle head idle look-around |
 | `B` | Stop the control loop |
 | Hold both triggers for 2 seconds | Safe shutdown |
 
 When the gamepad is connected, the service disables Wi-Fi to improve 2.4GHz Bluetooth stability. Turn off the controller when you need SSH; Wi-Fi will be restored automatically.
+
+`START`, `RT` and `LT` were chosen, not left over. The joystick event loop reports button PRESSES (`JS_EVENT_BUTTON` with value 1) and never a release, so a "second layer" while `GUIDE` is held cannot be detected; once the five gestures are bound, every face button of the XBOX layout is claimed (`B` is the stop flag, `BACK` the IMU display, the rest moves / emotions / posture / idle), which leaves `START` as the only free button. The two kicks therefore take one trigger each — the input layer accepts trigger names for gestures, and the reference runtime asks for skills on a trigger the same way.
+
+Putting the kicks on triggers cannot collide with the shutdown gesture: holding both triggers is read by the launcher daemon only while it is armed, i.e. with no control loop running. Once the loop starts, the daemon stops reading events and the trigger axes belong to the loop's `GamepadInputSource`, which only looks at the rising edge.
 
 ## Common Commands
 
@@ -980,6 +1085,7 @@ Run these from the `microduck/` directory on your development computer:
 | `make sync` | Sync local deployment code to `~/microduck` on the Pi. |
 | `make setup` | Sync code and run `uv sync --frozen` on the Pi. Use after dependency changes. |
 | `make run` | Sync and start the control loop. |
+| `make test` | Run the 61D observation-contract unit tests (no robot, no simulation). |
 | `make stop` | Stop the control loop. |
 | `make shutdown` | Safely shut down the Pi. |
 | `make imu` | Print IMU/gyro data. |
@@ -990,11 +1096,24 @@ Run these from the `microduck/` directory on your development computer:
 
 ## Updating the Model
 
-The ONNX model exported from `mjlab_microduck/` should be placed at:
+The ONNX models exported from `mjlab_microduck/` should be placed at:
 
 ```bash
-microduck/src/agents/walk.onnx
+microduck/src/agents/walk.onnx           # trained on Mjlab-Velocity-Microduck
+microduck/src/agents/velstand.onnx       # trained on Mjlab-VelStand-Microduck (optional, replaces walk + standup)
+microduck/src/agents/stand.onnx          # trained on Mjlab-Stand-Microduck (optional)
+microduck/src/agents/sitstand.onnx       # trained on Mjlab-SitStand-Microduck (optional)
+microduck/src/agents/groundpick.onnx     # trained on Mjlab-GroundPick-Microduck (optional)
+microduck/src/agents/standup.onnx        # trained on Mjlab-StandUp-Microduck (optional)
+microduck/src/agents/roulade.onnx        # trained on Mjlab-Roulade-Microduck (optional)
+microduck/src/agents/ballkick.onnx       # trained on Mjlab-BallKick-Right-Microduck (optional, right foot)
+microduck/src/agents/ballkick_left.onnx  # trained on Mjlab-BallKick-Left-Microduck (optional, left foot)
 ```
+
+All nine share the 61D observation contract and are loaded by file name: a missing file just does not register its slot, so installing only `walk.onnx` still works. `walk.onnx`, `stand.onnx`, `sitstand.onnx`, `groundpick.onnx` and `standup.onnx` are trained and released in this repository; `velstand.onnx`, `roulade.onnx`, `ballkick.onnx` and `ballkick_left.onnx` are wired slots that stay dormant until you run those tasks.
+The loader checks the input width and the `joint_names` metadata, so a 51D model fails loudly instead of running broken.
+
+Neither kick covers the other foot: the right-foot network only swings at the ball on the right side and the left-foot network only on the left, so pressing `l` / `LT` without `ballkick_left.onnx` installed does nothing at all (the slot is not registered). On the real robot you place the ball yourself: the training spawn point is 9 cm in front of the trunk centre and 4.2 cm towards the kicking foot, mirrored for the other foot, with 1.5 cm of placement noise around it.
 
 Then sync:
 
@@ -1003,7 +1122,7 @@ cd microduck
 make sync
 ```
 
-The next run will load the new `walk.onnx`.
+The next run will load the new `walk.onnx` / `velstand.onnx` / `stand.onnx` / `sitstand.onnx` / `groundpick.onnx` / `standup.onnx` / `roulade.onnx` / `ballkick.onnx` / `ballkick_left.onnx`.
 
 ## Rebuilding a Release Image
 
@@ -1022,15 +1141,11 @@ Recommended workflow:
    - cloud-init state.
    - shell history, logs, and apt cache.
 5. Reset `bootfs/network-config` to placeholder values.
-6. Verify that `~/microduck/src/agents/walk.onnx`, `.venv`, and `microduck-gamepad.service` exist.
+6. Verify that `~/microduck/src/agents/` holds the models (`walk.onnx` at minimum, plus whichever of `velstand.onnx` / `stand.onnx` / `sitstand.onnx` / `groundpick.onnx` / `standup.onnx` / `roulade.onnx` / `ballkick.onnx` / `ballkick_left.onnx` were trained), `.venv`, and `microduck-gamepad.service` exist.
 7. Use PiShrink to create `microduck.img.xz`.
 8. Compute SHA256 and record the checksum in the README or Release notes.
 
-Detailed steps are in:
-
-```bash
-microduck/docs/dev/clone_sd.md
-```
+Detailed steps live in the upstream full-size repository at `microduck/docs/dev/clone_sd.md`; this tutorial repo dropped `microduck/docs/` when it was trimmed, so that file is not here.
 
 ## Directory Layout
 
@@ -1045,11 +1160,21 @@ microduck/docs/dev/clone_sd.md
 │   │   ├── robot_controller.py
 │   │   ├── imu_reader.py
 │   │   ├── agents/walk.onnx
-│   │   └── moves/walk.py
-│   ├── systemd/
-│   └── docs/
+│   │   ├── agents/velstand.onnx
+│   │   ├── agents/stand.onnx
+│   │   ├── agents/sitstand.onnx
+│   │   ├── agents/groundpick.onnx
+│   │   ├── agents/standup.onnx
+│   │   ├── agents/roulade.onnx
+│   │   ├── agents/ballkick.onnx
+│   │   ├── agents/ballkick_left.onnx
+│   │   └── moves/policy_move.py
+│   ├── tests/test_61d_contract.py
+│   └── systemd/
 └── mjlab_microduck/
     ├── src/mjlab_microduck/
+    ├── scripts/
+    ├── tests/test_61d_obs_contract.py
     └── logs/
 ```
 
@@ -1095,8 +1220,10 @@ Hold the robot first, then check:
 
 - Left/right leg servo IDs are not swapped.
 - Knee offsets match the physical assembly.
-- IMU mounting orientation is correct.
-- `walk.onnx` matches the current hardware.
+- IMU mounting orientation is correct (`IMU_MOUNT_QUAT` describes the trunk→sensor rotation).
+- `walk.onnx` matches the current hardware and was trained under the 61D contract.
+
+If it does end up down: with `standup.onnx` installed the recovery layer takes over on its own once the trunk tilts past ~78° (press `u` / `GUIDE` to trigger an attempt manually). With `velstand.onnx` installed there is no such layer — the walking network gets up by itself. With neither, pick the duck up by hand.
 
 ## Safety Notes
 
@@ -1104,4 +1231,5 @@ Hold the robot first, then check:
 - Do not test near the edge of a table.
 - Do not run for a long time on low battery.
 - Do not cut power directly. Use `make shutdown` or the gamepad shutdown gesture first.
+- After a fall, make sure the servos have stopped moving before picking the robot up, by hand or with a `u` / `GUIDE` recovery request; never let the recovery play out on a table edge.
 - Before charging or powering on, check for shorts, polarity, and insulation.

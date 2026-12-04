@@ -1,4 +1,4 @@
-.PHONY: sync setup run stop shutdown voltage imu imu-check imu-viewer sim viewer direction-check direction-check-sim gamepad-headless-enable gamepad-headless-disable
+.PHONY: sync setup test run stop shutdown voltage imu imu-check imu-viewer sim viewer direction-check direction-check-sim gamepad-headless-enable gamepad-headless-disable
 
 HOST ?= microduck
 ID ?=
@@ -23,6 +23,10 @@ sync:
 
 setup: sync
 	ssh -tt $(HOST) "bash -l -c 'cd microduck && UV_HTTP_TIMEOUT=$(UV_HTTP_TIMEOUT) uv sync --frozen'"
+
+# 61D observation-contract unit tests (no robot, no simulation).
+test:
+	PYTHONPATH=src uv run --group dev pytest tests -q
 
 sim:
 	PYTHONPATH=src uv run --group sim src/sim/sim_main.py --hz 50

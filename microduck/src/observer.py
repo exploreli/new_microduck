@@ -20,7 +20,7 @@ class RobotState:
     acc: list[float] = field(default_factory=list) # accelerometer readings in g (ax, ay, az)
     gyro: list[float] = field(default_factory=list) # gyroscope readings in rad/s (gx, gy, gz)
     quat: list[float] = field(default_factory=list) # IMU orientation as a quaternion (w, x, y, z)
-    body_quat: list[float] = field(default_factory=list) # body frame orientation as a quaternion (w, x, y, z)
+    body_quat: list[float] = field(default_factory=list) # trunk (body) frame orientation as a quaternion (w, x, y, z)
     projected_gravity: list[float] = field(default_factory=list) # gravity vector projected in the policy IMU frame
     
     # Motor states
@@ -78,9 +78,10 @@ class Observer:
             state.gyro = list(self.controller.read_gyro())
             state.quat = list(self.controller.read_quat(dt))
 
-            # Keep body_quat for diagnostics, but feed the policy gravity in the
-            # mounted IMU frame. Training applies IMU_MOUNT_QUAT to body gravity,
-            # which is equivalent to using the real BNO08x sensor-frame gravity.
+            # body_quat is the trunk-frame attitude and feeds the 61D policy contract
+            # (PolicyMove derives projected gravity in that frame, no mount baking).
+            # projected_gravity below stays in the raw sensor frame for the legacy
+            # direct-drive consumers (squat logging, IMU display).
             state.body_quat = list(imu_quat_to_body(state.quat))
             state.projected_gravity = list(quat_apply_inverse(state.quat, [0.0, 0.0, 1.0]))
 

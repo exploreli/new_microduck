@@ -107,8 +107,10 @@ http://www.apache.org/licenses/LICENSE-2.0
       <!-- Part charger -->
       <!-- Frame body -->
       <site group="3" name="body" pos="0 0 0" quat="1 -0 -0 -0"/>
-      <!-- Frame imu -->
-      <site group="3" name="imu" pos="0.01483 -0.002 0.0675" quat="0.5 -0.5 -0.5 0.5"/>
+      <!-- Frame imu: orientation must equal constants.IMU_MOUNT_QUAT (trunk -> sensor),
+           which is also the imu site frame of the training model, so the simulated
+           gyro/framequat match the real BNO08x readings the policies are fed. -->
+      <site group="3" name="imu" pos="0.01483 -0.002 0.0675" quat="0.7071068 0 0.7071068 0"/>
       <!-- Link head -->
       <body name="head" pos="-0.00204165 -0 0.126" quat="0.707107 0 0 0.707107">
         <!-- Joint from trunk to head -->

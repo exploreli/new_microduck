@@ -10,12 +10,23 @@ Usage:
 
 import argparse
 
+from constants import WALK_POLICY_NAME
 from scheduler import Scheduler
 from sim.mujoco_input import MuJoCoInputSource
 from sim.mujoco_controller import MuJoCoController
+from moves import head_behavior
+from moves.policy_move import build_policy_moves
 from moves.rotate_head import RotateHeadMove
 from moves.squat import SquatMove
-from moves.walk import WalkMove
+
+# Posture / gesture bindings, identical to the real robot's keyboard layout.
+# "k" / "l" run the two kick networks here, but src/model/mjcf/scene.xml has no
+# ball body: the swing plays out in mid-air. Use mjlab_microduck's
+# scripts/infer_onnx_viser.py --ballkick / --ballkick-left for the scene the tasks
+# were trained against.
+POSTURE_KEY = "c"
+GESTURE_KEYS = {"p": "groundpick", "u": "standup", "r": "roulade",
+                "k": "ballkick", "l": "ballkick_left"}
 
 
 def main() -> None:
@@ -30,6 +41,14 @@ def main() -> None:
     args = parser.parse_args()
 
     input_source = MuJoCoInputSource(move_keys={"h": "head", "s": "squat", "v": "walk"})
+    input_source.set_emotion_hooks(
+        emotions={"1": "yes", "2": "no", "3": "curious"},
+        idle_toggle_key="g",
+        posture_key=POSTURE_KEY,
+        gesture_keys=GESTURE_KEYS,
+        on_emotion=head_behavior.play_emotion,
+        on_idle_toggle=lambda enabled: head_behavior.set_idle_enabled(enabled),
+    )
     controller = MuJoCoController(
         mjcf_path="src/model/mjcf/scene.xml",
         key_callback=input_source.key_callback,
@@ -47,13 +66,21 @@ def main() -> None:
         frequency_hz=args.hz,
         controller=controller,
         input_source=input_source,
-        moves={
-            "head": RotateHeadMove(),
-            "squat": SquatMove(),
-            "walk": WalkMove(controller=controller),
-        },
+        moves=build_sim_moves(controller),
     )
     scheduler.run()
+
+
+def build_sim_moves(controller: MuJoCoController) -> dict:
+    """Direct-drive moves plus the RL policy slots that have a policy installed."""
+    moves: dict = {
+        "head": RotateHeadMove(),
+        "squat": SquatMove(),
+    }
+    moves.update(build_policy_moves(controller))
+    if WALK_POLICY_NAME not in [getattr(m, "policy_name", "") for m in moves.values()]:
+        print(f"[INFO] no {WALK_POLICY_NAME} in src/agents: only the direct moves run")
+    return moves
 
 
 if __name__ == "__main__":

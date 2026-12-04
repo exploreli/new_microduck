@@ -25,6 +25,10 @@ class Scenario:
     lin_vel_y: float
     ang_vel_z: float
     push: bool = False
+    # 4D head pose command (rad deltas from HOME, order
+    # [neck_pitch, head_pitch, head_yaw, head_roll]) — part of the 61D contract's
+    # 13D command: twist(3) + head_pose(4) + body_pose(6).
+    head_cmd: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
 
 
 SCENARIOS = (
@@ -43,6 +47,12 @@ SCENARIOS = (
     Scenario("forward_medium_with_push", 0.4, 0.0, 0.0, push=True),
     Scenario("lateral_left_with_push", 0.0, 0.15, 0.0, push=True),
     Scenario("rotate_left_with_push", 0.0, 0.0, 0.8, push=True),
+    # Head pose command tracking while standing / walking slowly.
+    Scenario("stand_head_look_left", 0.0, 0.0, 0.0, head_cmd=(0.0, 0.0, 0.8, 0.0)),
+    Scenario("stand_head_nod", 0.0, 0.0, 0.0, head_cmd=(0.4, 0.4, 0.0, 0.0)),
+    Scenario(
+        "forward_slow_head_tilt", 0.2, 0.0, 0.0, head_cmd=(0.0, 0.3, -0.6, 0.2)
+    ),
 )
 
 
@@ -122,6 +132,15 @@ def set_command(env: ManagerBasedRlEnv, scenario: Scenario) -> None:
     ):
         if hasattr(term, attr):
             getattr(term, attr)[:] = False
+
+    # Force the 4D head pose command (rad deltas from HOME). The term
+    # resamples on its own interval, so it must be re-forced every step like
+    # the twist command above.
+    head_term = env.command_manager.get_term("head_pose")
+    head = torch.tensor(
+        scenario.head_cmd, device=env.device, dtype=head_term.command.dtype
+    )
+    head_term.command[:] = head
 
 
 def frame_to_uint8(frame: np.ndarray) -> np.ndarray:
@@ -203,6 +222,8 @@ def main() -> None:
                 video_path,
                 "command=",
                 (scenario.lin_vel_x, scenario.lin_vel_y, scenario.ang_vel_z),
+                "head=",
+                scenario.head_cmd,
                 "push=",
                 scenario.push,
                 flush=True,

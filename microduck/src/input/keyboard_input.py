@@ -9,7 +9,7 @@ import tty
 import threading
 from pathlib import Path
 
-from input.input_source import InputSource, UserInput
+from input.input_source import InputSource, UserInput, copy_user_input, request_gesture
 
 VELOCITY_STEP = 0.1
 VELOCITY_MAX = 1.0
@@ -27,15 +27,37 @@ class KeyboardInputSource(InputSource):
     Args:
         move_keys: mapping from key character to move name, e.g. {"h": "head", "w": "walk"}.
         stop_flag_path: path to the stop flag file polled by the scheduler.
+        emotion_keys: mapping from key character to head emotion name, e.g. {"1": "yes"}.
+        posture_key: key that toggles the sitstand posture (sit / stand), or None
+            to disable. A held state, mirrored in UserInput.posture_sit.
+        gesture_keys: mapping from key character to policy slot name, e.g.
+            {"p": "groundpick"}. Each press asks the router for one episode.
+        idle_toggle_key: key that toggles the head idle look-around generator.
+        on_emotion: callback invoked with an emotion name when an emotion key is pressed.
+        on_idle_toggle: callback invoked with the new enabled flag when the idle key
+            is pressed; must return the resulting enabled state to be displayed.
     """
 
     def __init__(
         self,
         move_keys: dict[str, str],
         stop_flag_path: str = "/tmp/microduck_scheduler.stop",
+        emotion_keys: dict[str, str] | None = None,
+        posture_key: str | None = None,
+        gesture_keys: dict[str, str] | None = None,
+        idle_toggle_key: str | None = None,
+        on_emotion=None,
+        on_idle_toggle=None,
     ) -> None:
         self._move_keys = move_keys
         self._stop_flag_path = Path(stop_flag_path)
+        self._emotion_keys = emotion_keys or {}
+        self._posture_key = posture_key
+        self._gesture_keys = gesture_keys or {}
+        self._idle_toggle_key = idle_toggle_key
+        self._on_emotion = on_emotion
+        self._on_idle_toggle = on_idle_toggle
+        self._idle_enabled = True
         self._state = UserInput()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -54,11 +76,7 @@ class KeyboardInputSource(InputSource):
 
     def read(self) -> UserInput:
         with self._lock:
-            return UserInput(
-                active_moves=set(self._state.active_moves),
-                velocity=dict(self._state.velocity),
-                show_imu=self._state.show_imu,
-            )
+            return copy_user_input(self._state)
 
     # ------------------------------------------------------------------
     # Internal
@@ -117,6 +135,25 @@ class KeyboardInputSource(InputSource):
             self._adjust_velocity("vtheta", -VELOCITY_STEP)
         elif key == _ARROW_LEFT:
             self._adjust_velocity("vtheta", +VELOCITY_STEP)
+        elif key in self._emotion_keys and self._on_emotion is not None:
+            emotion = self._emotion_keys[key]
+            self._on_emotion(emotion)
+        elif self._posture_key is not None and key == self._posture_key:
+            with self._lock:
+                self._state.posture_sit = not self._state.posture_sit
+                sit = self._state.posture_sit
+            print(f"Posture: {'sit' if sit else 'stand'}", end="\r\n", flush=True)
+        elif key in self._gesture_keys:
+            slot = self._gesture_keys[key]
+            with self._lock:
+                request_gesture(self._state, slot)
+            print(f"Gesture '{slot}' requested", end="\r\n", flush=True)
+        elif self._idle_toggle_key is not None and key == self._idle_toggle_key:
+            self._idle_enabled = not self._idle_enabled
+            if self._on_idle_toggle is not None:
+                self._idle_enabled = bool(self._on_idle_toggle(self._idle_enabled))
+            status = "enabled" if self._idle_enabled else "disabled"
+            print(f"Head idle look-around {status}", end="\r\n", flush=True)
 
     def _adjust_velocity(self, axis: str, delta: float) -> None:
         with self._lock:
@@ -136,6 +173,16 @@ class KeyboardInputSource(InputSource):
         lines = [
             "Keyboard controls:",
             *(f"  [{key}]      toggle move '{name}'" for key, name in self._move_keys.items()),
+            *(f"  [{key}]      play head emotion '{name}'" for key, name in self._emotion_keys.items()),
+        ]
+        if self._posture_key is not None:
+            lines.append(f"  [{self._posture_key}]      toggle posture sit / stand")
+        lines += [
+            *(f"  [{key}]      request policy gesture '{slot}'" for key, slot in self._gesture_keys.items()),
+        ]
+        if self._idle_toggle_key is not None:
+            lines.append(f"  [{self._idle_toggle_key}]      toggle head idle look-around")
+        lines += [
             "  [i]      toggle IMU/gyro display",
             "  [arrows] vx (up/down), vtheta (left/right)",
             "  [x]      reset velocity to zero",

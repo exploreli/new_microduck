@@ -18,6 +18,11 @@ dependencies = [
 [project.entry-points."mjlab.tasks"]
 mjlab_microduck = "mjlab_microduck.tasks"
 
+[dependency-groups]
+dev = [
+  "pytest>=8.0",
+]
+
 [tool.ruff]
 src = ["src"]  # Helpful for recognizing first-party imports.
 indent-width = 4
