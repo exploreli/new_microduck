@@ -152,18 +152,18 @@ uv run python scripts/infer_onnx_viser.py \
 # [OK] 可同时启动 —— 走路 + 站立（scene_walk.xml）
 uv run python scripts/infer_onnx_viser.py \
   --walk logs/rsl_rl/mjlab_microduck_velocity/2026-11-27_22-04-47_neck-range/2026-11-27_22-04-47_neck-range.onnx \
-  --stand ../microduck/src/agents/stand.onnx
+  --stand logs/rsl_rl/mjlab_microduck_stand/2026-12-05_15-55-49/2026-12-05_15-55-49.onnx
 #
 # [OK] 可同时启动 —— sitstand 静止槽 + 四个手势 + standup 起身
 #      （--scene auto 见踢球槽自动切 scene_ball.xml；去掉两个踢球选项则回落 scene.xml）
 
 uv run python scripts/infer_onnx_viser.py \
-  --sitstand /home/dev_common/lizhifeng/project/duck/logs/rsl_rl/mjlab_microduck_sitstand/2026-11-28_00-39-55_neck-range/2026-11-28_00-39-55_neck-range.onnx \
-  --roulade logs/rsl_rl/mjlab_microduck_roulade/2026-11-27_19-04-44_mjlab_microduck_roulade/2026-11-27_19-04-44_mjlab_microduck_roulade.onnx \
+  --sitstand logs/rsl_rl/mjlab_microduck_sitstand/2026-12-05_17-39-48/2026-12-05_17-39-48.onnx \
+  --roulade logs/rsl_rl/mjlab_microduck_roulade/2026-12-05_19-49-12_mjlab_microduck_roulade/2026-12-05_19-49-12_mjlab_microduck_roulade.onnx \
   --groundpick logs/rsl_rl/mjlab_microduck_groundpick/2026-11-27_19-03-07/2026-11-27_19-03-07.onnx \
-  --ballkick /home/dev_common/lizhifeng/project/duck/logs/rsl_rl/mjlab_microduck_ball_kick_right/2026-11-28_03-20-55_neck-range/2026-11-28_03-20-55_neck-range.onnx \
-  --ballkick-left /home/dev_common/lizhifeng/project/duck/logs/rsl_rl/mjlab_microduck_ball_kick_left/2026-11-28_04-33-52_neck-range/2026-11-28_04-33-52_neck-range.onnx \
-  --standup /home/dev_common/lizhifeng/project/duck/logs/rsl_rl/mjlab_microduck_standup/2026-11-28_02-01-59_neck-range/2026-11-28_02-01-59_neck-range.onnx
+  --ballkick logs/rsl_rl/mjlab_microduck_ball_kick_right/2026-12-05_18-40-14_ball_kick_right/2026-12-05_18-40-14_ball_kick_right.onnx \
+  --ballkick-left logs/rsl_rl/mjlab_microduck_ball_kick_left/2026-12-05_18-40-38_ball_kick_left/2026-12-05_18-40-38_ball_kick_left.onnx \
+  --standup logs/rsl_rl/mjlab_microduck_standup/2026-12-05_17-39-15/2026-12-05_17-39-15.onnx
 #
 # [OK] 可同时启动 —— velstand 自愈 + 手势（sitstand / stand / standup 全部让位）
 uv run python scripts/infer_onnx_viser.py \

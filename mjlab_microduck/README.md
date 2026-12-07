@@ -68,7 +68,7 @@ Start the training with:
 
 ```
 uv run train Mjlab-Velocity-Microduck \
-  --env.scene.num-envs 8192 \
+  --env.scene.num-envs 4096 \
   --agent.logger tensorboard \
   --agent.resume True
 uv run tensorboard --logdir logs/rsl_rl/mjlab_microduck_velocity/
